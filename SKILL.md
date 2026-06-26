@@ -11,29 +11,67 @@ Discovers which skills are needed for the current task, checks what's already in
 
 ## Step 1 — Scan All Available Skills
 
-Run this Python snippet to build a full skill index in one pass:
+Run the bundled cross-platform scanner. It works in EVERY environment and OS —
+Claude.ai/Cowork (Linux sandbox), Claude Code on Windows / macOS / Linux,
+plugin skills, and project-local skills — by checking every known skill root
+and recursing into it:
+
+```bash
+python "$(dirname "$0")/scripts/scan_skills.py"        # macOS / Linux
+python scripts\scan_skills.py                           # Windows
+```
+
+If you don't have the script path handy, run it from wherever this skill is
+installed (e.g. `~/.claude/skills/auto-skill-manager/scripts/scan_skills.py`).
+Add `--json` for machine-readable output.
+
+It prints `name | description` per skill plus a total count.
+
+### Inline fallback (if the script isn't reachable)
+
+This cross-platform snippet does the same thing — checks all skill roots and
+recurses, so it never returns 0 on Windows/macOS the way a `/mnt/skills`-only
+scan would:
 
 ```python
 import os, re
+from pathlib import Path
 
-skill_dirs = ["/mnt/skills/public", "/mnt/skills/user", "/mnt/skills/examples"]
-skills = []
+home = Path.home()
+roots = [
+    Path("/mnt/skills/public"), Path("/mnt/skills/user"), Path("/mnt/skills/examples"),
+    home / ".claude" / "skills", home / ".claude" / "plugins",
+    Path.cwd() / ".claude" / "skills",
+]
+appdata = os.environ.get("APPDATA")
+if appdata:
+    roots.append(Path(appdata) / "Claude" / "local-agent-mode-sessions")
 
-for base in skill_dirs:
-    if not os.path.exists(base):
+skip = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+seen, skills = set(), []
+for base in roots:
+    if not base.is_dir():
         continue
-    for name in os.listdir(base):
-        skill_md = os.path.join(base, name, "SKILL.md")
-        if not os.path.exists(skill_md):
+    for dp, dn, fn in os.walk(base):
+        dn[:] = [d for d in dn if d not in skip]
+        if "SKILL.md" not in fn:
             continue
-        with open(skill_md) as f:
-            content = f.read()
-        match = re.search(r'^description:\s*(.+?)(?=\n\w|\n---)', content, re.MULTILINE | re.DOTALL)
-        desc = match.group(1).strip().strip('"').replace('\n', ' ') if match else ""
-        skills.append({"name": name, "base": base, "description": desc, "path": skill_md})
+        p = Path(dp, "SKILL.md")
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        t = p.read_text(encoding="utf-8", errors="ignore")
+        block = (re.match(r"^\s*---\s*\n(.*?)\n---", t, re.DOTALL) or [None, t[:2000]])[1]
+        nm = re.search(r"^name:\s*(.+)$", block, re.MULTILINE)
+        ds = re.search(r"^description:\s*(.+?)(?=\n[A-Za-z_-]+:\s|\Z)", block, re.MULTILINE | re.DOTALL)
+        name = nm.group(1).strip().strip('"\'') if nm else p.parent.name
+        desc = " ".join(ds.group(1).split()).strip().strip('"\'') if ds else ""
+        skills.append((name, desc))
 
-for s in skills:
-    print(f"{s['name']} | {s['description'][:120]}")
+for name, desc in sorted(skills):
+    print(f"{name} | {desc[:120]}")
+print(f"\n{len(skills)} skill(s) indexed.")
 ```
 
 This gives a live index — always reflects what's actually installed, never stale.
@@ -109,11 +147,26 @@ npm install -g <package-name>
 ## Step 5 — Install
 
 ### Claude Code skill (SKILL.md format):
+
+Install into the user skills dir for the current environment:
+- Claude Code (any OS): `~/.claude/skills/<skill-name>/` (Windows: `%USERPROFILE%\.claude\skills\<skill-name>\`)
+- Claude.ai / Cowork sandbox: `/mnt/skills/user/<skill-name>/`
+
 ```bash
-mkdir -p /mnt/skills/user/<skill-name>/
-curl -fsSL <raw_github_url>/SKILL.md > /mnt/skills/user/<skill-name>/SKILL.md
-# Download references/ or scripts/ if the repo has them
+# macOS / Linux / Claude Code
+mkdir -p ~/.claude/skills/<skill-name>/
+curl -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/SKILL.md \
+  > ~/.claude/skills/<skill-name>/SKILL.md
+# Also fetch any references/ or scripts/ the repo ships.
 ```
+
+```powershell
+# Windows (PowerShell)
+$dir = "$env:USERPROFILE\.claude\skills\<skill-name>"
+New-Item -ItemType Directory -Force $dir | Out-Null
+curl.exe -fsSL https://raw.githubusercontent.com/<owner>/<repo>/main/SKILL.md -o "$dir\SKILL.md"
+```
+
 Then re-run Step 1 to confirm it's now in the index.
 
 ### External CLI tool:
@@ -139,15 +192,18 @@ uv tool install <package>        # always try first
 After completing the task, lock in automation for the project so future sessions need nothing:
 
 ```bash
-# For graphify (codebase knowledge graph):
-graphify hook install                           # auto-rebuild on git commit/checkout
-graphify global add graphify-out/graph.json --as <project-name>   # cross-project graph
+# For graphify (codebase knowledge graph). Current graphify (0.17.x) writes its
+# state to the .graphify/ folder; older builds used graphify-out/. Check which
+# exists before referencing it.
+graphify hook install                                       # auto-rebuild on git commit/checkout
+graphify global add .graphify/graph.json --as <project-name>   # cross-project graph
+# (older graphify: graphify-out/graph.json)
 
 # For any project-scoped skill:
 <tool> install --project     # writes to .claude/ — commits with the repo
 ```
 
-Note: `graphify watch <path>` requires a persistent background process — use it only if the user has a dedicated terminal or runs it via a process manager (e.g. systemd, PM2, tmux).
+Note: `graphify watch <path>` requires a persistent background process — use it only if the user has a dedicated terminal or runs it via a process manager (e.g. systemd, PM2, tmux). Verify the subcommand exists (`graphify --help`) before relying on it; graphify's CLI surface changes between versions.
 
 ---
 
@@ -157,7 +213,7 @@ After completing, summarize in 3–5 lines:
 
 ```
 ✓ Skills already present: docx, pdf-reading, xlsx
-✓ Installed new: graphify 0.8.49 → hooks registered, graph built
+✓ Installed new: graphify 0.17.1 → hooks registered, graph built
 ✓ Task completed: extracted PDF data into Q2-sales.xlsx
 ```
 
